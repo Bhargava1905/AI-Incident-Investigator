@@ -1,0 +1,26 @@
+[
+  {
+    "id": "INC-2025-0312",
+    "title": "Payment latency spike after deployment v2.1.0",
+    "summary": "Latency increased 40% post-deploy due to gRPC timeout misconfiguration on fraud-service calls. Resolved by rollback and adjusting deadline from 500ms to 2000ms.",
+    "tags": ["latency", "grpc", "timeout", "deployment", "payment-service"]
+  },
+  {
+    "id": "INC-2025-0428",
+    "title": "Checkout 500s due to DB connection pool exhaustion",
+    "summary": "Connection pool reached max size; new connections rejected. Fixed by increasing pool from 50 to 200 and adding pgbouncer.",
+    "tags": ["database", "connection-pool", "checkout-service"]
+  },
+  {
+    "id": "INC-2025-0511",
+    "title": "Fraud service CPU saturation under burst traffic",
+    "summary": "Thread pool too small for spike traffic. Mitigated by HPA tuning and async queue offload.",
+    "tags": ["cpu", "thread-pool", "fraud-service", "scaling"]
+  },
+  {
+    "id": "INC-2025-0602",
+    "title": "Cache stampede after Redis failover",
+    "summary": "Cache misses caused upstream overload. Added request coalescing and stale-while-revalidate strategy.",
+    "tags": ["cache", "redis", "stampede"]
+  }
+]

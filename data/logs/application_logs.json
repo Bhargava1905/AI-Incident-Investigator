@@ -1,0 +1,9 @@
+[
+  {"timestamp": "2026-06-20T10:00:01Z", "service": "payment-service", "level": "INFO",  "message": "Request processed in 120ms"},
+  {"timestamp": "2026-06-20T10:01:14Z", "service": "payment-service", "level": "INFO",  "message": "Request processed in 135ms"},
+  {"timestamp": "2026-06-20T10:05:02Z", "service": "payment-service", "level": "WARN",  "message": "gRPC call to fraud-service slow: 1800ms"},
+  {"timestamp": "2026-06-20T10:06:45Z", "service": "payment-service", "level": "ERROR", "message": "gRPC DEADLINE_EXCEEDED calling fraud-service after 2500ms"},
+  {"timestamp": "2026-06-20T10:07:11Z", "service": "payment-service", "level": "ERROR", "message": "Retry exhausted for fraud-service, returning 503"},
+  {"timestamp": "2026-06-20T10:08:33Z", "service": "fraud-service",   "level": "WARN",  "message": "Thread pool saturated, queue depth=128"},
+  {"timestamp": "2026-06-20T10:09:00Z", "service": "deployment",      "level": "INFO",  "message": "Deployed payment-service v2.3.1 at 10:00:00Z"}
+]

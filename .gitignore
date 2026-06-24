@@ -1,0 +1,28 @@
+# Virtual Environment
+.venv/
+venv/
+
+# Python Cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment Variables
+.env
+
+# ChromaDB
+vector_store/chroma_db/
+
+# IDE
+.vscode/
+.idea/
+
+# Mac
+.DS_Store
+
+# Testing
+.pytest_cache/
+
+# Logs
+*.log
+
