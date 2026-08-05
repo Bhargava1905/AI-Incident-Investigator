@@ -1,35 +1,55 @@
-"""LangChain LLM factory. Returns a real ChatOpenAI or a deterministic mock."""
+"""LLM factory with explicit offline and production modes."""
+
 from langchain_core.messages import AIMessage
-from config import OPENAI_API_KEY, OPENAI_MODEL, USE_MOCK_LLM
 
+from config import get_settings
 
-MOCK_RESPONSE = (
-    "## 1. Probable Root Cause\n"
-    "Latency regression on `payment-service` introduced by deployment **v2.3.1** "
-    "at 10:00:00Z. gRPC calls to `fraud-service` return `DEADLINE_EXCEEDED` at ~2500ms, "
-    "indicating a misconfigured client deadline.\n\n"
-    "## 2. Supporting Evidence\n"
-    "- Log `gRPC DEADLINE_EXCEEDED calling fraud-service after 2500ms` at 10:06:45Z.\n"
-    "- p95 latency jumped 140ms -> 2500ms; error rate hit ~10%.\n"
-    "- `fraud-service` thread pool saturated (queue depth=128), CPU 91%.\n\n"
-    "## 3. Recommended Immediate Action\n"
-    "Rollback `payment-service` to **v2.3.0** and re-run smoke tests.\n\n"
-    "## 4. Recommended Long-term Fix\n"
-    "Externalize gRPC deadlines into config, add canary gate on p95 latency, "
-    "pre-warm thread pool. Similar incident: **INC-2025-0312**."
-)
+MOCK_RESPONSE = """## 1. Incident Timeline
+- 10:00 UTC — payment-service v2.3.1 deployed.
+- 10:06 UTC — fraud-service calls began timing out.
+- 10:07 UTC — P1 latency alert triggered.
+
+## 2. Probable Root Cause
+The evidence is consistent with a latency regression after deployment **v2.3.1**.
+gRPC calls to `fraud-service` returned `DEADLINE_EXCEEDED` at about 2500 ms.
+
+## 3. Supporting Evidence
+- The application log records a gRPC deadline error.
+- p95 latency and error rate rose sharply after the deployment.
+- Historical incident `INC-2025-0312` describes a similar failure mode.
+
+## 4. Deployment Impact Assessment
+The close timing and matching timeout change make v2.3.1 a likely contributor.
+This remains a hypothesis until rollback or controlled comparison confirms it.
+
+## 5. Recommended Immediate Action
+Rollback payment-service to **v2.3.0**, monitor latency/error rate, and run smoke tests.
+
+## 6. Recommended Long-term Fix
+Externalize gRPC deadlines, add canary SLO gates, and test dependency saturation
+behavior before release."""
 
 
 class MockChatModel:
-    """Drop-in stand-in for a LangChain chat model when no API key is present."""
+    """Deterministic stand-in used in local development and tests."""
 
     def invoke(self, messages):
         return AIMessage(content=MOCK_RESPONSE)
 
 
 def get_llm():
-    """Return a chat model with a uniform `.invoke(messages)` interface."""
-    if USE_MOCK_LLM or not OPENAI_API_KEY:
+    settings = get_settings()
+    if settings.use_mock_llm:
         return MockChatModel()
+    if not settings.openai_api_key:
+        raise RuntimeError("OPENAI_API_KEY must be configured when USE_MOCK_LLM=false")
+
     from langchain_openai import ChatOpenAI
-    return ChatOpenAI(model=OPENAI_MODEL, temperature=0.2, api_key=OPENAI_API_KEY)
+
+    return ChatOpenAI(
+        model=settings.openai_model,
+        temperature=0.1,
+        api_key=settings.openai_api_key.get_secret_value(),
+        timeout=settings.llm_timeout_seconds,
+        max_retries=settings.llm_max_retries,
+    )

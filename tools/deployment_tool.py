@@ -1,14 +1,10 @@
-import json
+"""Deployment-history adapter (replace with Argo CD/GitHub in production)."""
 
-def get_recent_deployments(service_name: str):
-    with open(
-        "data/deployments/deployment_history.json",
-        "r"
-    ) as f:
-        deployments = json.load(f)
+from config import get_settings
+from data_access import load_json, require_list
 
-    return [
-        d
-        for d in deployments
-        if d["service"] == service_name
-    ]
+
+def get_recent_deployments(service_name: str) -> list[dict]:
+    settings = get_settings()
+    deployments = require_list(load_json(settings.deployments_path), settings.deployments_path)
+    return [item for item in deployments if item.get("service") == service_name]

@@ -1,102 +1,125 @@
-"""ChromaDB wrapper to index and query historical incidents (the RAG store).
+"""Versioned and idempotent Chroma store for historical incident retrieval."""
 
-Resilient design:
-- Fix macOS Homebrew-Python SSL by pointing every HTTP client at certifi's CA bundle.
-- Try sentence-transformers (semantic embeddings).
-- If the model can't be downloaded (offline / firewall / SSL), fall back to a
-  local TF-IDF embedder so the demo still runs end-to-end.
-"""
-import os
-import json
-
-# ---- 1. Fix macOS SSL BEFORE any HuggingFace / httpx import ----------------
-try:
-    import certifi
-    _CA = certifi.where()
-    os.environ.setdefault("SSL_CERT_FILE", _CA)
-    os.environ.setdefault("REQUESTS_CA_BUNDLE", _CA)
-    os.environ.setdefault("CURL_CA_BUNDLE", _CA)
-except Exception:
-    pass
+import logging
+import re
+from typing import Any
 
 import chromadb
-from chromadb.api.types import Documents, Embeddings, EmbeddingFunction
+from chromadb.api.types import Documents, EmbeddingFunction, Embeddings
 
-from config import VECTOR_DB_PATH, COLLECTION_NAME, INCIDENTS_PATH
+from config import get_settings
+from data_access import DataSourceError, load_json, require_list
+
+logger = logging.getLogger(__name__)
 
 
-# ---- 2. Pick the best embedder available -----------------------------------
-def _build_embedder() -> EmbeddingFunction:
-    """Try sentence-transformers; on any failure use a TF-IDF fallback."""
-    try:
-        from chromadb.utils import embedding_functions
-        ef = embedding_functions.SentenceTransformerEmbeddingFunction(
-            model_name="all-MiniLM-L6-v2"
+class LocalHashingEmbeddingFunction(EmbeddingFunction):
+    """Stateless offline lexical embeddings with a stable vector dimension."""
+
+    def __init__(self, dimensions: int = 384) -> None:
+        from sklearn.feature_extraction.text import HashingVectorizer
+
+        self._vectorizer = HashingVectorizer(
+            n_features=dimensions,
+            alternate_sign=False,
+            norm="l2",
+            stop_words="english",
         )
-        # Force a tiny call to surface network/SSL errors NOW, not later
-        ef(["warmup"])
-        print("✅ Using SentenceTransformer embeddings (all-MiniLM-L6-v2)")
-        return ef
-    except Exception as e:
-        print(
-            f"⚠️  SentenceTransformer unavailable ({type(e).__name__}); "
-            "falling back to local TF-IDF embedder."
-        )
-        return TfidfEmbeddingFunction()
+        self._dimensions = dimensions
 
+    @staticmethod
+    def name() -> str:
+        return "incident-local-hashing-v1"
 
-class TfidfEmbeddingFunction(EmbeddingFunction):
-    """Tiny fully-offline embedder using scikit-learn TF-IDF.
+    def get_config(self) -> dict[str, Any]:
+        return {"dimensions": self._dimensions}
 
-    Not as semantic as a transformer, but perfectly good for a small KB demo.
-    """
-
-    def __init__(self):
-        from sklearn.feature_extraction.text import TfidfVectorizer
-        # We fit on the historical incidents once
-        with open(INCIDENTS_PATH) as f:
-            incidents = json.load(f)
-        corpus = [
-            f"{i['title']} {i['summary']} {' '.join(i['tags'])}" for i in incidents
-        ]
-        self.vec = TfidfVectorizer(stop_words="english").fit(corpus)
+    @staticmethod
+    def build_from_config(config: dict[str, Any]) -> "LocalHashingEmbeddingFunction":
+        return LocalHashingEmbeddingFunction(dimensions=int(config["dimensions"]))
 
     def __call__(self, input: Documents) -> Embeddings:
-        mat = self.vec.transform(input).toarray()
-        return mat.tolist()
+        return self._vectorizer.transform(input).toarray().tolist()
 
 
-# ---- 3. The vector store ---------------------------------------------------
+def build_embedder() -> EmbeddingFunction:
+    settings = get_settings()
+    if settings.embedding_provider == "local-hashing":
+        logger.info("embedding_provider_selected", extra={"status": "local-hashing"})
+        return LocalHashingEmbeddingFunction()
+
+    from chromadb.utils import embedding_functions
+
+    logger.info(
+        "embedding_provider_selected",
+        extra={"status": "sentence-transformers"},
+    )
+    return embedding_functions.SentenceTransformerEmbeddingFunction(
+        model_name=settings.embedding_model
+    )
+
+
 class IncidentVectorStore:
-    def __init__(self):
-        self.client = chromadb.PersistentClient(path=VECTOR_DB_PATH)
-        self.embedder = _build_embedder()
+    def __init__(self) -> None:
+        settings = get_settings()
+        settings.vector_db_path.mkdir(parents=True, exist_ok=True)
+        provider_suffix = re.sub(r"[^a-z0-9_-]", "-", settings.embedding_provider)
+        collection_name = f"{settings.collection_name}_{provider_suffix}"
+        self._settings = settings
+        self.client = chromadb.PersistentClient(path=str(settings.vector_db_path))
         self.collection = self.client.get_or_create_collection(
-            name=COLLECTION_NAME,
-            embedding_function=self.embedder,
+            name=collection_name,
+            embedding_function=build_embedder(),
+            metadata={"hnsw:space": "cosine"},
         )
 
-    def index_incidents(self):
-        """Load historical incidents JSON and embed them once."""
-        if self.collection.count() > 0:
-            return  # already indexed
+    def sync_incidents(self) -> None:
+        """Upsert current records and remove stale records from the collection."""
+        incidents = require_list(
+            load_json(self._settings.incidents_path), self._settings.incidents_path
+        )
+        docs: list[str] = []
+        metas: list[dict[str, str]] = []
+        ids: list[str] = []
+        for incident in incidents:
+            try:
+                incident_id = str(incident["id"])
+                title = str(incident["title"])
+                summary = str(incident["summary"])
+                tags = [str(tag) for tag in incident.get("tags", [])]
+            except KeyError as exc:
+                raise DataSourceError(
+                    f"historical incident is missing required field {exc.args[0]}"
+                ) from exc
+            ids.append(incident_id)
+            docs.append(f"{title}. {summary}. Tags: {', '.join(tags)}")
+            metas.append({"id": incident_id, "title": title})
 
-        with open(INCIDENTS_PATH, "r") as f:
-            incidents = json.load(f)
+        if ids:
+            self.collection.upsert(documents=docs, metadatas=metas, ids=ids)
+        existing = set(self.collection.get(include=[]).get("ids", []))
+        stale_ids = list(existing.difference(ids))
+        if stale_ids:
+            self.collection.delete(ids=stale_ids)
+        logger.info("incident_index_synced", extra={"status": f"{len(ids)} records"})
 
-        docs, metas, ids = [], [], []
-        for inc in incidents:
-            text = f"{inc['title']}. {inc['summary']}. Tags: {', '.join(inc['tags'])}"
-            docs.append(text)
-            metas.append({"id": inc["id"], "title": inc["title"]})
-            ids.append(inc["id"])
-
-        self.collection.add(documents=docs, metadatas=metas, ids=ids)
-
-    def query(self, query_text: str, k: int = 3):
-        """Return top-k semantically similar past incidents."""
-        results = self.collection.query(query_texts=[query_text], n_results=k)
-        hits = []
-        for doc, meta in zip(results["documents"][0], results["metadatas"][0]):
-            hits.append({"id": meta["id"], "title": meta["title"], "text": doc})
-        return hits
+    def query(self, query_text: str, k: int = 3) -> list[dict]:
+        query_text = query_text.strip()
+        count = self.collection.count()
+        if not query_text or count == 0:
+            return []
+        results = self.collection.query(query_texts=[query_text], n_results=min(k, count))
+        documents = results.get("documents") or [[]]
+        metadatas = results.get("metadatas") or [[]]
+        distances = results.get("distances") or [[]]
+        return [
+            {
+                "id": meta["id"],
+                "title": meta["title"],
+                "text": document,
+                "distance": distance,
+            }
+            for document, meta, distance in zip(
+                documents[0], metadatas[0], distances[0], strict=False
+            )
+        ]

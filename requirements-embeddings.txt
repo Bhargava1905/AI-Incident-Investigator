@@ -1,0 +1,2 @@
+# Optional semantic embedding provider (large model/runtime download).
+sentence-transformers==5.6.0
